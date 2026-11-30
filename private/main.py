@@ -18,7 +18,7 @@ from enums import eng_codes
 from flask import Flask, send_from_directory, request, session, redirect, jsonify, abort
 from flask_sock import Sock
 from gevent.pool import Pool
-from gevent.pywsgi import WSGIServer
+from gevent.pywsgi import WSGIHandler, WSGIServer
 from flask_compress import Compress
 from simple_websocket.ws import Base as WebsocketBase
 from PIL import Image, ImageDraw, ImageFont
@@ -3896,6 +3896,23 @@ conn.set_message_listener(on_message, threading=False)
 # Backfill replay keyframes in the background without delaying startup.
 _background_tasks.append(_backfill_all_station_keyframes)
 
+class _WSGIHandler(WSGIHandler):
+    def handle_one_response(self):
+        super().handle_one_response()
+        # flask-sock upgrades a dup'd socket and returns [] without calling
+        # start_response, leaving gevent's keep-alive loop to parse trailing
+        # WebSocket frames as a second HTTP request.
+        if self.status is None or self.environ.get('HTTP_UPGRADE', '').lower() == 'websocket':
+            self.close_connection = True
+
+    def handle(self):
+        try:
+            super().handle()
+        except OSError as exc:
+            if exc.errno not in self.ignored_socket_errors:
+                raise
+
+
 def _run_server():
     if sys.platform.startswith('linux'):
         import resource
@@ -3908,7 +3925,10 @@ def _run_server():
     stopped = gevent.event.Event()
     handlers = [gevent.signal_handler(sig, stopped.set)
                 for sig in (signal.SIGINT, signal.SIGTERM)]
-    server = WSGIServer(('127.0.0.1', 8000), app, spawn=Pool(12_000), log=None)
+    server = WSGIServer(
+        ('127.0.0.1', 8000), app, spawn=Pool(12_000), log=None,
+        handler_class=_WSGIHandler,
+    )
     tasks = []
     try:
         server.start()
