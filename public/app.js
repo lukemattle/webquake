@@ -3157,6 +3157,26 @@ function placeAllEpicenters() {
 // Tsunami card
 let activeTsunamiData = null;
 let activeTsunamiObs  = null;
+let lastTsunamiSoundFingerprint = null;
+
+function tsunamiSoundFingerprint(data) {
+    return JSON.stringify([
+        data.report_time ?? null,
+        data.quake_time ?? null,
+        data.warning_level ?? null,
+        data.region_codes || [],
+        data.kind_codes || [],
+        data.heights || [],
+        data.height_conditions || [],
+        data.height_over || [],
+        data.conditions || [],
+        data.arrival_times || [],
+        data.obs_region_codes || [],
+        data.obs_heights || [],
+        data.obs_height_conditions || [],
+        data.obs_height_over || [],
+    ]);
+}
 
 // Offshore tsunami observation station regions
 // JMA's offshore observation telegrams give a station name/code but no
@@ -3784,7 +3804,7 @@ function createWebSocket() {
         if (replayActive) {
             replayLiveBuffer.push(data);
             if (replayLiveBuffer.length > 1000) replayLiveBuffer.shift();
-            if (!lockTimelineOnReplay && REPLAY_DISMISS_TYPES.has(data.type)) exitReplay();
+            if (!lockTimelineOnReplay && REPLAY_DISMISS_TYPES.has(data.type) && !data.source_refresh_only) exitReplay();
             return;
         }
         displayData(data);
@@ -4519,12 +4539,17 @@ function displayData(data) {
         drawTsunamiCoastlines(data);
         renderTsunamiCard();
         if (!data.source_refresh_only) {
-            if (data.warning_level === 'Warning' || data.warning_level === 'Major Warning') {
-                if (!muteTsunamiWarning) playSound(sndTsunamiWarning);
-            } else {
-                if (!muteTsunamiAdvisory) playSound(sndNewTsunami);
+            const fp = tsunamiSoundFingerprint(data);
+            const isNewTsunami = fp !== lastTsunamiSoundFingerprint;
+            if (!replayActive) lastTsunamiSoundFingerprint = fp;
+            if (isNewTsunami) {
+                if (data.warning_level === 'Warning' || data.warning_level === 'Major Warning') {
+                    if (!muteTsunamiWarning) playSound(sndTsunamiWarning);
+                } else {
+                    if (!muteTsunamiAdvisory) playSound(sndNewTsunami);
+                }
+                if (data.warning_level) loadTimelineMarkersAndGaps();
             }
-            if (data.warning_level) loadTimelineMarkersAndGaps();
         }
     } else if (data.type === 'tsunami_obs') {
         activeTsunamiObs = data;
@@ -4533,6 +4558,7 @@ function displayData(data) {
     } else if (data.type === 'tsunami_clear') {
         activeTsunamiData = null;
         activeTsunamiObs  = null;
+        if (!replayActive) lastTsunamiSoundFingerprint = null;
         clearTsunamiCoastlines();
         clearOffshoreObsRegions();
         renderTsunamiCard();
@@ -4540,6 +4566,17 @@ function displayData(data) {
         activeTsunamiObs = null;
         clearOffshoreObsRegions();
         renderTsunamiCard();
+    } else if (data.type === 'tsunami_source_status') {
+        let changed = false;
+        if (activeTsunamiData && activeTsunamiData.source === data.source) {
+            activeTsunamiData = { ...activeTsunamiData, source_valid_until: data.source_valid_until };
+            changed = true;
+        }
+        if (activeTsunamiObs && activeTsunamiObs.source === data.source) {
+            activeTsunamiObs = { ...activeTsunamiObs, source_valid_until: data.source_valid_until };
+            changed = true;
+        }
+        if (changed) renderTsunamiCard();
     } else if (data.type === 'tw_earthquake') {
         // Show the CWA report on the map and in history; keep it out of the EEW panel.
         activeTwQuakeData = data;
