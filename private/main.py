@@ -18,7 +18,7 @@ from enums import eng_codes
 from flask import Flask, send_from_directory, request, session, redirect, jsonify, abort
 from flask_sock import Sock
 from gevent.pool import Pool
-from gevent.pywsgi import WSGIServer
+from gevent.pywsgi import WSGIHandler, WSGIServer
 from flask_compress import Compress
 from simple_websocket.ws import Base as WebsocketBase
 from PIL import Image, ImageDraw, ImageFont
@@ -1051,10 +1051,17 @@ def on_message(message: dict):
         return
 
     if message['type'] == 'source_status' and message.get('source') == 'wolfx':
+        changed = False
         for cached in (recent_tsunami_data, recent_offshore_obs_data):
-            if cached and cached.get('source') == 'wolfx':
+            if cached and cached.get('source') == 'wolfx' and cached.get('source_valid_until', 0) != 0:
                 cached['source_valid_until'] = 0
-                send_data_to_all_sockets({**cached, 'source_refresh_only': True})
+                changed = True
+        if changed:
+            send_data_to_all_sockets({
+                'type': 'tsunami_source_status',
+                'source': 'wolfx',
+                'source_valid_until': 0,
+            })
         return
     
     if message['type'] == 'data':
@@ -1078,10 +1085,18 @@ def on_message(message: dict):
             output_data['source_valid_until'] = message['source_valid_until']
 
         if message.get('_source_refresh_only'):
-            cached = recent_tsunami_data if output_data['type'] == 'tsunami' else recent_offshore_obs_data
-            if cached and cached.get('source') == 'wolfx':
-                cached['source_valid_until'] = output_data.get('source_valid_until', 0)
-                send_data_to_all_sockets({**cached, 'source_refresh_only': True})
+            new_valid_until = output_data.get('source_valid_until', 0)
+            changed = False
+            for cached in (recent_tsunami_data, recent_offshore_obs_data):
+                if cached and cached.get('source') == 'wolfx' and cached.get('source_valid_until', 0) != new_valid_until:
+                    cached['source_valid_until'] = new_valid_until
+                    changed = True
+            if changed:
+                send_data_to_all_sockets({
+                    'type': 'tsunami_source_status',
+                    'source': 'wolfx',
+                    'source_valid_until': new_valid_until,
+                })
             return
 
         if message.get('_historical'):
@@ -3201,6 +3216,16 @@ def _history_reconstruct_state(at):
     tsunami_obs = _history_latest_single('tsunami_obs', ['tsunami_clear', 'tsunami_obs_clear'], at)
     if tsunami_obs:
         messages.append(tsunami_obs)
+    if tsunami or tsunami_obs:
+        status_ts = _history_max_ts('tsunami_source_status', at)
+        latest_tsunami_ts = max(
+            _history_max_ts('tsunami', at) or 0,
+            _history_max_ts('tsunami_obs', at) or 0,
+        )
+        if status_ts is not None and status_ts >= latest_tsunami_ts:
+            tsunami_status = _history_latest_single('tsunami_source_status', ['tsunami_clear'], at)
+            if tsunami_status:
+                messages.append(tsunami_status)
     jma_hist = _history_latest_jma_history(at)
     if jma_hist:
         messages.append(jma_hist)
@@ -3871,6 +3896,23 @@ conn.set_message_listener(on_message, threading=False)
 # Backfill replay keyframes in the background without delaying startup.
 _background_tasks.append(_backfill_all_station_keyframes)
 
+class _WSGIHandler(WSGIHandler):
+    def handle_one_response(self):
+        super().handle_one_response()
+        # flask-sock upgrades a dup'd socket and returns [] without calling
+        # start_response, leaving gevent's keep-alive loop to parse trailing
+        # WebSocket frames as a second HTTP request.
+        if self.status is None or self.environ.get('HTTP_UPGRADE', '').lower() == 'websocket':
+            self.close_connection = True
+
+    def handle(self):
+        try:
+            super().handle()
+        except OSError as exc:
+            if exc.errno not in self.ignored_socket_errors:
+                raise
+
+
 def _run_server():
     if sys.platform.startswith('linux'):
         import resource
@@ -3883,7 +3925,10 @@ def _run_server():
     stopped = gevent.event.Event()
     handlers = [gevent.signal_handler(sig, stopped.set)
                 for sig in (signal.SIGINT, signal.SIGTERM)]
-    server = WSGIServer(('127.0.0.1', 8000), app, spawn=Pool(12_000), log=None)
+    server = WSGIServer(
+        ('127.0.0.1', 8000), app, spawn=Pool(12_000), log=None,
+        handler_class=_WSGIHandler,
+    )
     tasks = []
     try:
         server.start()

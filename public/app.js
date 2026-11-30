@@ -1,4 +1,4 @@
-const VERSION = 'v1.1.3';
+const VERSION = 'v1.1.4';
 const FRONTEND_ASSET_BASE = new URL('.', document.currentScript.src);
 
 // Data source filter (Both / Japan only / Taiwan only)
@@ -3157,6 +3157,26 @@ function placeAllEpicenters() {
 // Tsunami card
 let activeTsunamiData = null;
 let activeTsunamiObs  = null;
+let lastTsunamiSoundFingerprint = null;
+
+function tsunamiSoundFingerprint(data) {
+    return JSON.stringify([
+        data.report_time ?? null,
+        data.quake_time ?? null,
+        data.warning_level ?? null,
+        data.region_codes || [],
+        data.kind_codes || [],
+        data.heights || [],
+        data.height_conditions || [],
+        data.height_over || [],
+        data.conditions || [],
+        data.arrival_times || [],
+        data.obs_region_codes || [],
+        data.obs_heights || [],
+        data.obs_height_conditions || [],
+        data.obs_height_over || [],
+    ]);
+}
 
 // Offshore tsunami observation station regions
 // JMA's offshore observation telegrams give a station name/code but no
@@ -3252,13 +3272,32 @@ function kindLabelZh(code) {
     return '預報';
 }
 
+let _lastTsunamiCardHtml = '';
+let _lastWolfxTsunamiStale = null;
+
+function getWolfxTsunamiSource() {
+    return activeTsunamiData?.source === 'wolfx'
+        ? activeTsunamiData
+        : (activeTsunamiObs?.source === 'wolfx' ? activeTsunamiObs : null);
+}
+
+function isWolfxTsunamiStale(sourceData) {
+    if (!sourceData) return false;
+    const clock = replayActive && replayClock != null ? currentReplayClock() : Date.now() / 1000;
+    return !sourceData.source_valid_until || clock >= sourceData.source_valid_until;
+}
+
 setInterval(() => {
-    if (activeTsunamiData?.source === 'wolfx' || activeTsunamiObs?.source === 'wolfx') renderTsunamiCard();
+    const sourceData = getWolfxTsunamiSource();
+    if (!sourceData) return;
+    if (isWolfxTsunamiStale(sourceData) !== _lastWolfxTsunamiStale) renderTsunamiCard();
 }, 1000);
 
 function renderTsunamiCard() {
     const panel = document.getElementById('tsunami-panel');
     if (!showJapan() || (!activeTsunamiData && !activeTsunamiObs)) {
+        _lastTsunamiCardHtml = '';
+        _lastWolfxTsunamiStale = null;
         panel.classList.remove('visible');
         positionTsunamiPanel();
         updateMapKey();
@@ -3267,13 +3306,11 @@ function renderTsunamiCard() {
     const d   = activeTsunamiData;
     const obs = activeTsunamiObs;
     let html = '<div class="tsun-card">';
-    const sourceData = d?.source === 'wolfx' ? d : (obs?.source === 'wolfx' ? obs : null);
-    if (sourceData) {
-        const clock = replayActive && replayClock != null ? currentReplayClock() : Date.now() / 1000;
-        const stale = !sourceData.source_valid_until || clock >= sourceData.source_valid_until;
-        html += stale
-            ? '<div class="tsun-time" role="status"><span class="en">Wolfx update unavailable. Last known report; check JMA for current warnings.</span><span class="ja">Wolfxの更新を確認できません。前回の情報です。最新の警報は気象庁で確認してください。</span><span class="zh">無法確認 Wolfx 更新。以下為上次資訊，請向日本氣象廳確認最新警報。</span></div>'
-            : '';
+    const sourceData = getWolfxTsunamiSource();
+    const stale = isWolfxTsunamiStale(sourceData);
+    _lastWolfxTsunamiStale = sourceData ? stale : null;
+    if (sourceData && stale) {
+        html += '<div class="tsun-time" role="status"><span class="en">Wolfx update unavailable. Last known report; check JMA for current warnings.</span><span class="ja">Wolfxの更新を確認できません。前回の情報です。最新の警報は気象庁で確認してください。</span><span class="zh">無法確認 Wolfx 更新。以下為上次資訊，請向日本氣象廳確認最新警報。</span></div>';
     }
 
     if (d) {
@@ -3339,7 +3376,7 @@ function renderTsunamiCard() {
             // stood-down coasts (replayed history)
             })).filter(r => !TSUNAMI_LIFTED_KINDS.has(r.code));
             rows.sort((a, b) => heightSortKey(b.h, b.hCond, b.code) - heightSortKey(a.h, a.hCond, a.code));
-            html += `<div class="tsun-section-label"><span class="en">Forecast Regions</span><span class="ja">予報・警報地域</span><span class="zh">預報・警報地區</span></div><div class="tsun-list">`;
+            html += `<div class="tsun-section-label"><span class="en">Forecast Regions</span><span class="ja">予報・警報地域</span><span class="zh">預報・警報地區</span></div><div class="tsun-list" data-tsun-list="forecast">`;
             rows.forEach(r => {
                 const kc = kindColor(r.code), ktc = kindTextColor(r.code);
                 // Before a max wave height/condition is reported, show the first-wave
@@ -3361,7 +3398,7 @@ function renderTsunamiCard() {
                 regionCode: (d.obs_region_codes || [])[i] || '',
             }));
             rows.sort((a, b) => heightSortKey(b.h, b.hCond, '') - heightSortKey(a.h, a.hCond, ''));
-            html += `<div class="tsun-sep"></div><div class="tsun-section-label"><span class="en">Observations</span><span class="ja">観測</span><span class="zh">觀測</span></div><div class="tsun-list">`;
+            html += `<div class="tsun-sep"></div><div class="tsun-section-label"><span class="en">Observations</span><span class="ja">観測</span><span class="zh">觀測</span></div><div class="tsun-list" data-tsun-list="obs">`;
             rows.forEach(r => {
                 const clickable = tsunamiRegionCentroids[String(r.regionCode)] ? ' tsun-row-clickable' : '';
                 html += `<div class="tsun-row${clickable}" data-tsun-code="${r.regionCode}"><span class="tsun-row-name"><span class="en">${r.en}</span><span class="ja">${r.ja}</span><span class="zh">${r.ja}</span></span><span class="tsun-row-height" style="color:#4fc3f7">${fmtHeight(r.h, r.hCond, r.over)}</span></div>`;
@@ -3380,7 +3417,7 @@ function renderTsunamiCard() {
         }));
         rows.sort((a, b) => heightSortKey(b.h, b.hCond, '') - heightSortKey(a.h, a.hCond, ''));
         if (d) html += '<div class="tsun-sep"></div>';
-        html += `<div class="tsun-section-label"><span class="en">Offshore Obs.</span><span class="ja">沖合観測</span><span class="zh">近海觀測</span></div><div class="tsun-list">`;
+        html += `<div class="tsun-section-label"><span class="en">Offshore Obs.</span><span class="ja">沖合観測</span><span class="zh">近海觀測</span></div><div class="tsun-list" data-tsun-list="offshore">`;
         rows.forEach(r => {
             const estBadge = r.estimated
                 ? '<span class="tsun-row-est-badge" title="Estimated location — exact station position unknown / 推定位置 — 観測点の正確な位置は不明 / 推估位置－確切觀測站位置不明">~</span>' : '';
@@ -3391,8 +3428,17 @@ function renderTsunamiCard() {
     }
 
     html += '</div>';
+    if (html === _lastTsunamiCardHtml && panel.classList.contains('visible')) return;
+    const savedScroll = new Map(
+        [...panel.querySelectorAll('.tsun-list[data-tsun-list]')].map(el => [el.dataset.tsunList, el.scrollTop])
+    );
+    _lastTsunamiCardHtml = html;
     panel.innerHTML = html;
     panel.classList.add('visible');
+    for (const el of panel.querySelectorAll('.tsun-list[data-tsun-list]')) {
+        const top = savedScroll.get(el.dataset.tsunList);
+        if (top) el.scrollTop = top;
+    }
     setLanguage(currentLanguage);
     positionTsunamiPanel();
     updateMapKey();
@@ -3784,7 +3830,7 @@ function createWebSocket() {
         if (replayActive) {
             replayLiveBuffer.push(data);
             if (replayLiveBuffer.length > 1000) replayLiveBuffer.shift();
-            if (!lockTimelineOnReplay && REPLAY_DISMISS_TYPES.has(data.type)) exitReplay();
+            if (!lockTimelineOnReplay && REPLAY_DISMISS_TYPES.has(data.type) && !data.source_refresh_only) exitReplay();
             return;
         }
         displayData(data);
@@ -4519,12 +4565,17 @@ function displayData(data) {
         drawTsunamiCoastlines(data);
         renderTsunamiCard();
         if (!data.source_refresh_only) {
-            if (data.warning_level === 'Warning' || data.warning_level === 'Major Warning') {
-                if (!muteTsunamiWarning) playSound(sndTsunamiWarning);
-            } else {
-                if (!muteTsunamiAdvisory) playSound(sndNewTsunami);
+            const fp = tsunamiSoundFingerprint(data);
+            const isNewTsunami = fp !== lastTsunamiSoundFingerprint;
+            if (!replayActive) lastTsunamiSoundFingerprint = fp;
+            if (isNewTsunami) {
+                if (data.warning_level === 'Warning' || data.warning_level === 'Major Warning') {
+                    if (!muteTsunamiWarning) playSound(sndTsunamiWarning);
+                } else {
+                    if (!muteTsunamiAdvisory) playSound(sndNewTsunami);
+                }
+                if (data.warning_level) loadTimelineMarkersAndGaps();
             }
-            if (data.warning_level) loadTimelineMarkersAndGaps();
         }
     } else if (data.type === 'tsunami_obs') {
         activeTsunamiObs = data;
@@ -4533,6 +4584,7 @@ function displayData(data) {
     } else if (data.type === 'tsunami_clear') {
         activeTsunamiData = null;
         activeTsunamiObs  = null;
+        if (!replayActive) lastTsunamiSoundFingerprint = null;
         clearTsunamiCoastlines();
         clearOffshoreObsRegions();
         renderTsunamiCard();
@@ -4540,6 +4592,17 @@ function displayData(data) {
         activeTsunamiObs = null;
         clearOffshoreObsRegions();
         renderTsunamiCard();
+    } else if (data.type === 'tsunami_source_status') {
+        let changed = false;
+        if (activeTsunamiData && activeTsunamiData.source === data.source) {
+            activeTsunamiData = { ...activeTsunamiData, source_valid_until: data.source_valid_until };
+            changed = true;
+        }
+        if (activeTsunamiObs && activeTsunamiObs.source === data.source) {
+            activeTsunamiObs = { ...activeTsunamiObs, source_valid_until: data.source_valid_until };
+            changed = true;
+        }
+        if (changed) renderTsunamiCard();
     } else if (data.type === 'tw_earthquake') {
         // Show the CWA report on the map and in history; keep it out of the EEW panel.
         activeTwQuakeData = data;
