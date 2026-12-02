@@ -390,17 +390,32 @@ class Connection:
                 return
             delay = min(delay * 2, 60)
 
+    def _http_get(self, session, url):
+        # Avoid the Brotli decoder path: some server installations mix
+        # distro urllib3 with a pip Brotli version it cannot stream.
+        headers = {'Accept-Encoding': 'gzip, deflate'}
+        try:
+            response = session.get(url, headers=headers, timeout=15)
+        except requests.exceptions.Timeout:
+            raise
+        except requests.exceptions.ConnectionError:
+            if self._stop.is_set():
+                raise
+            # A pooled keep-alive socket can be closed by the server between polls
+            # (e.g. RemoteDisconnected). Clear the pool and retry once on a fresh socket.
+            session.close()
+            response = session.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+        return response
+
     def _poll_details(self):
         with requests.Session() as session:
             while not self._stop.is_set():
                 try:
-                    # Avoid the Brotli decoder path: some server installations mix
-                    # distro urllib3 with a pip Brotli version it cannot stream.
-                    response = session.get(
-                        'https://api.wolfx.jp/jma_earthquake_detail.json',
-                        headers={'Accept-Encoding': 'gzip, deflate'}, timeout=15)
-                    response.raise_for_status()
+                    response = self._http_get(session, 'https://api.wolfx.jp/jma_earthquake_detail.json')
                     self._handle_details(response.json())
+                except requests.RequestException as err:
+                    logger.warning('Wolfx earthquake detail poll failed: %s', err)
                 except Exception:
                     logger.exception('Wolfx earthquake detail poll failed')
                 if not self._stop.is_set():
@@ -418,11 +433,11 @@ class Connection:
                     try:
                         with self._delivery_lock:
                             generation = self._tsunami_generation if feed == 'jma_tsunami' else None
-                        response = session.get('https://api.wolfx.jp/' + feed + '.json',
-                                               headers={'Accept-Encoding': 'gzip, deflate'}, timeout=15)
-                        response.raise_for_status()
+                        response = self._http_get(session, 'https://api.wolfx.jp/' + feed + '.json')
                         self._on_message(None, json.dumps({**response.json(), 'type': feed}), generation)
-                    except (requests.RequestException, ValueError):
+                    except requests.RequestException as err:
+                        logger.warning('Wolfx %s HTTP recovery failed: %s', feed, err)
+                    except ValueError:
                         logger.warning('Wolfx %s HTTP recovery failed', feed, exc_info=True)
                 self._stop.wait(30)
 
