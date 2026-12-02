@@ -618,6 +618,7 @@ html[lang="zh"] .en, html[lang="zh"] .ja { display: none; }
     .leaflet-bottom { bottom: var(--mobile-map-bottom); }
     #settings-popup, #timeline-panel { bottom: calc(var(--mobile-footer-offset) + 8px); }
     #map-key { bottom: calc(var(--mobile-map-bottom) + 24px); }
+    #tsunami-panel .tsun-card { margin-top: 0; }
     #settings-popup { max-height: calc(100dvh - var(--mobile-footer-offset) - 28px); }
     #regions-entry:not([hidden]) {
         display: inline-flex; position: absolute; left: 10px; z-index: 1000;

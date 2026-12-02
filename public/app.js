@@ -1,4 +1,4 @@
-const VERSION = 'v1.1.4';
+const VERSION = 'v1.1.5';
 const FRONTEND_ASSET_BASE = new URL('.', document.currentScript.src);
 
 // Data source filter (Both / Japan only / Taiwan only)
@@ -3444,7 +3444,10 @@ function renderTsunamiCard() {
     updateMapKey();
 }
 
-// Mobile summary cards share a row, so following panels must clear both.
+const MOBILE_PANEL_GAP = 8;
+
+// Mobile summary cards share a row, so following panels must clear both unless
+// they fit horizontally to the left of #obs-panel.
 function summaryPanelsBottom() {
     const eew = document.getElementById('eew-panel');
     const obs = document.getElementById('obs-panel');
@@ -3452,15 +3455,29 @@ function summaryPanelsBottom() {
         obs.classList.contains('visible') ? obs.getBoundingClientRect().bottom : 0);
 }
 
+function panelTopBelowSummary(panelEl) {
+    const eew = document.getElementById('eew-panel');
+    const eewBottom = eew.getBoundingClientRect().bottom;
+    if (!window.matchMedia('(max-width: 750px)').matches) return summaryPanelsBottom();
+    const obs = document.getElementById('obs-panel');
+    if (!obs.classList.contains('visible')) return eewBottom;
+    const obsRect = obs.getBoundingClientRect();
+    if (!panelEl) return Math.max(eewBottom, obsRect.bottom);
+    if (panelEl.getBoundingClientRect().right + MOBILE_PANEL_GAP <= obsRect.left) return eewBottom;
+    return Math.max(eewBottom, obsRect.bottom);
+}
+
 function positionTsunamiPanel() {
     positionRegionsPanel();
     const panel = document.getElementById('tsunami-panel');
     if (panel.classList.contains('visible')) {
-        const regionsEl = document.getElementById('regions-panel');
-        const anchor = window.innerWidth <= 750 ? document.getElementById('regions-entry') : regionsEl;
-        const bottom = !anchor.hidden ? anchor.getBoundingClientRect().bottom : summaryPanelsBottom();
-        panel.style.top = (bottom + 6) + 'px';
         panel.style.left = '10px';
+        const mobile = window.matchMedia('(max-width: 750px)').matches;
+        const anchor = mobile ? document.getElementById('regions-entry') : document.getElementById('regions-panel');
+        const summaryBottom = panelTopBelowSummary(panel);
+        const anchorBottom = !anchor.hidden ? anchor.getBoundingClientRect().bottom : 0;
+        const bottom = Math.max(summaryBottom, anchorBottom);
+        panel.style.top = (bottom + 6) + 'px';
     }
     positionMapKey();
     positionRegionPopup();
@@ -3470,8 +3487,8 @@ function positionTsunamiPanel() {
 function positionRegionsPanel() {
     const panel = document.getElementById('regions-panel');
     const entry = document.getElementById('regions-entry');
-    if (window.innerWidth <= 750) {
-        entry.style.top = (summaryPanelsBottom() + 6) + 'px';
+    if (window.matchMedia('(max-width: 750px)').matches) {
+        if (!entry.hidden) entry.style.top = (panelTopBelowSummary(entry) + 6) + 'px';
         panel.style.top = '';
         panel.style.maxHeight = '';
         return;

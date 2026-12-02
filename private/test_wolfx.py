@@ -165,6 +165,53 @@ class WolfxTests(unittest.TestCase):
         messages=wolfx.adapt_tsunami({**self.tsunami,'status':'cleared','areas':[]},now=now)
         self.assertEqual(self.process(messages[0]),{'type':'tsunami_clear'})
 
+    def test_forecast_forwards_official_valid_datetime_and_expired_snapshot_clears(self):
+        forecast = {
+            'type': 'jma_tsunami',
+            'trusted': True,
+            'status': 'forecast_only',
+            'validUntil': '2026-11-30T04:05:00Z',
+            'report': {
+                'id': 'f1',
+                'time': '2026-11-30T04:00:00Z',
+                'issuedAt': '2026-11-30T04:00:30Z',
+                'validUntil': '2026-12-01T06:00:00Z',
+                'eventIds': ['20261130121430'],
+            },
+            'areas': [{'code': '100', 'name': 'coast', 'kind': '71', 'maxWave': {'height': 0.2}}],
+            'observations': [],
+        }
+        active_now = wolfx.timestamp('2026-11-30T04:01:00Z')
+        active_messages = wolfx.adapt_tsunami(forecast, now=active_now)
+        self.assertEqual(len(active_messages), 1)
+        self.assertEqual(active_messages[0]['body']['validDateTime'], '2026-12-01T06:00:00+00:00')
+
+        expired = {
+            **forecast,
+            'status': 'expired',
+            'validUntil': '2026-12-02T11:25:00Z',
+            'areas': [],
+        }
+        expired_now = wolfx.timestamp('2026-12-02T11:20:00Z')
+        # Unverified expiry conditions must still never clear.
+        self.assertEqual(wolfx.adapt_tsunami({**expired, 'areas': forecast['areas']}, now=expired_now), [])
+        self.assertEqual(wolfx.adapt_tsunami({**expired, 'trusted': False}, now=expired_now), [])
+        self.assertEqual(wolfx.adapt_tsunami(expired, now=wolfx.timestamp('2026-12-01T05:59:00Z')), [])
+        self.assertEqual(
+            wolfx.adapt_tsunami({**expired, 'report': {k: v for k, v in forecast['report'].items() if k != 'validUntil'}}, now=expired_now),
+            [],
+        )
+
+        # Official expiry clears once and repeated polls stay silent.
+        with patch.object(wolfx.time, 'time', return_value=active_now):
+            self.conn._on_message(None, json.dumps(forecast))
+        self.assertEqual(self.listener.call_count, 1)
+        with patch.object(wolfx.time, 'time', return_value=expired_now):
+            self.conn._on_message(None, json.dumps(expired))
+            self.conn._on_message(None, json.dumps({**expired, 'validUntil': '2026-12-02T11:26:00Z'}))
+        self.assertEqual(self.listener.call_count, 2)
+        self.assertEqual(self.process(self.listener.call_args.args[0]), {'type': 'tsunami_clear'})
+
     def test_heartbeat_and_old_eew(self):
         ws=Mock()
         self.conn._on_message(ws,json.dumps({'type':'heartbeat'}))

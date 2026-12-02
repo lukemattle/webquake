@@ -190,21 +190,30 @@ def adapt_tsunami(data, now=None):
     if not issued:
         return []
     status = data.get('status')
-    if status not in ('active', 'forecast_only', 'cleared', 'none_reported'):
-        return []  # Unknown/expired is never an official all-clear.
-    body = {'tsunami': {'forecasts': [tsunami_area(a) for a in data.get('areas') or []]}}
-    clear = status in ('cleared', 'none_reported')
+    official_deadline = timestamp(report.get('validUntil'))
+    official_valid = iso(report.get('validUntil'))
+    areas = data.get('areas') or []
+    official_expiry = (
+        status == 'expired'
+        and official_deadline is not None
+        and official_deadline <= now
+        and not areas
+    )
+    if status not in ('active', 'forecast_only', 'cleared', 'none_reported') and not official_expiry:
+        return []  # Unknown or unverified expiry is never an official all-clear.
+    body = {'tsunami': {'forecasts': [tsunami_area(a) for a in areas]}}
+    clear = status in ('cleared', 'none_reported') or official_expiry
     if clear:
         body['comments'] = {'warning': {'codes': ['0107']}}
     elif not body['tsunami']['forecasts']:
         return []
     event_id = next(iter(report.get('eventIds') or []), '')
     target = iso(report.get('targetTime') or report.get('originTime')) or issued
-    messages = [envelope('VTSE41', event_id, issued, target, body)]
+    valid_meta = {'validDateTime': official_valid} if (not clear and official_valid) else {}
+    messages = [envelope('VTSE41', event_id, issued, target, body, **valid_meta)]
     if clear:
         messages[0]['wolfx_payload'] = data
         return messages
-    official_deadline = timestamp(report.get('validUntil'))
     if official_deadline is not None:
         deadline = min(deadline, official_deadline)
         if deadline <= now:
@@ -226,8 +235,11 @@ def adapt_tsunami(data, now=None):
         # VTSE52 groups offshore stations in areas; WebQuake expects stations.
         if product == 'VTSE52':
             observed = [station for area in observed for station in (area.get('stations') or [area])]
+        obs_valid = iso(observation.get('validUntil')) or official_valid
+        obs_meta = {'validDateTime': obs_valid} if obs_valid else {}
         messages.append(envelope(product, event_id, observed_time, target,
-                                 {'tsunami': {'forecasts': body['tsunami']['forecasts'], 'observations': observed}}))
+                                 {'tsunami': {'forecasts': body['tsunami']['forecasts'], 'observations': observed}},
+                                 **obs_meta))
     for message in messages:
         message['source_valid_until'] = deadline
         message['wolfx_payload'] = data
@@ -378,17 +390,32 @@ class Connection:
                 return
             delay = min(delay * 2, 60)
 
+    def _http_get(self, session, url):
+        # Avoid the Brotli decoder path: some server installations mix
+        # distro urllib3 with a pip Brotli version it cannot stream.
+        headers = {'Accept-Encoding': 'gzip, deflate'}
+        try:
+            response = session.get(url, headers=headers, timeout=15)
+        except requests.exceptions.Timeout:
+            raise
+        except requests.exceptions.ConnectionError:
+            if self._stop.is_set():
+                raise
+            # A pooled keep-alive socket can be closed by the server between polls
+            # (e.g. RemoteDisconnected). Clear the pool and retry once on a fresh socket.
+            session.close()
+            response = session.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+        return response
+
     def _poll_details(self):
         with requests.Session() as session:
             while not self._stop.is_set():
                 try:
-                    # Avoid the Brotli decoder path: some server installations mix
-                    # distro urllib3 with a pip Brotli version it cannot stream.
-                    response = session.get(
-                        'https://api.wolfx.jp/jma_earthquake_detail.json',
-                        headers={'Accept-Encoding': 'gzip, deflate'}, timeout=15)
-                    response.raise_for_status()
+                    response = self._http_get(session, 'https://api.wolfx.jp/jma_earthquake_detail.json')
                     self._handle_details(response.json())
+                except requests.RequestException as err:
+                    logger.warning('Wolfx earthquake detail poll failed: %s', err)
                 except Exception:
                     logger.exception('Wolfx earthquake detail poll failed')
                 if not self._stop.is_set():
@@ -406,11 +433,11 @@ class Connection:
                     try:
                         with self._delivery_lock:
                             generation = self._tsunami_generation if feed == 'jma_tsunami' else None
-                        response = session.get('https://api.wolfx.jp/' + feed + '.json',
-                                               headers={'Accept-Encoding': 'gzip, deflate'}, timeout=15)
-                        response.raise_for_status()
+                        response = self._http_get(session, 'https://api.wolfx.jp/' + feed + '.json')
                         self._on_message(None, json.dumps({**response.json(), 'type': feed}), generation)
-                    except (requests.RequestException, ValueError):
+                    except requests.RequestException as err:
+                        logger.warning('Wolfx %s HTTP recovery failed: %s', feed, err)
+                    except ValueError:
                         logger.warning('Wolfx %s HTTP recovery failed', feed, exc_info=True)
                 self._stop.wait(30)
 
